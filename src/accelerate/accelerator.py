@@ -35,7 +35,14 @@ import torch.utils.hooks as hooks
 from accelerate.utils.dataclasses import FP8BackendType
 
 from .big_modeling import _attach_context_parallel_hooks, _refuse_recurrent_layers_under_sequence_parallelism
-from .checkpointing import load_accelerator_state, load_custom_state, save_accelerator_state, save_custom_state
+from .checkpointing import (
+    load_accelerator_state,
+    load_custom_state,
+    load_gradient_accumulation_state,
+    save_accelerator_state,
+    save_custom_state,
+    save_gradient_accumulation_state,
+)
 from .data_loader import DataLoaderDispatcher, prepare_data_loader, skip_first_batches
 from .logging import get_logger
 from .optimizer import AcceleratedOptimizer
@@ -3659,6 +3666,22 @@ class Accelerator:
             save_on_each_node=self.project_configuration.save_on_each_node,
             safe_serialization=safe_serialization,
         )
+        # Persist the in-progress gradient accumulation window (the accumulated gradients and the
+        # window progress) so that a checkpoint taken at any microstep inside a window can be
+        # resumed by a new object with exactly the same result as an uninterrupted run. FSDP,
+        # DeepSpeed and Megatron-LM manage their own gradients and checkpoints via their engines.
+        if self.distributed_type not in (
+            DistributedType.FSDP,
+            DistributedType.DEEPSPEED,
+            DistributedType.MEGATRON_LM,
+        ):
+            save_gradient_accumulation_state(
+                output_dir,
+                self._models,
+                self.state.process_index,
+                self.step,
+                self.gradient_state.num_steps,
+            )
         for i, obj in enumerate(self._custom_objects):
             save_custom_state(obj, output_dir, i, save_on_each_node=self.project_configuration.save_on_each_node)
         self.project_configuration.iteration += 1
@@ -3817,6 +3840,19 @@ class Accelerator:
         )
         if "step" in override_attributes:
             self.step = override_attributes["step"]
+        # Restore the accumulated gradients of an in-progress gradient accumulation window.
+        # Checkpoints without the per-process gradient state file (e.g. checkpoints created by
+        # older Accelerate versions) are simply skipped, preserving backwards compatibility.
+        if self.distributed_type not in (
+            DistributedType.FSDP,
+            DistributedType.DEEPSPEED,
+            DistributedType.MEGATRON_LM,
+        ):
+            load_gradient_accumulation_state(
+                input_dir,
+                self._models,
+                self.state.process_index,
+            )
         custom_checkpoints = [
             f for f in os.listdir(input_dir) if re.search(r"^custom_checkpoint_\d+\.pkl$", f) is not None
         ]

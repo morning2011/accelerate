@@ -18,10 +18,11 @@ from typing import Optional
 
 import numpy as np
 import torch
-from safetensors.torch import load_model
+from safetensors.torch import load_file, load_model, save_file
 from torch.amp import GradScaler
 
 from .utils import (
+    GRADIENT_ACCUMULATION_STATE_NAME,
     MODEL_NAME,
     OPTIMIZER_NAME,
     RNG_STATE_NAME,
@@ -305,6 +306,150 @@ def load_accelerator_state(
         logger.info("Could not load random states")
 
     return override_attributes
+
+
+# Suffix used for the per-process gradient accumulation state files. Each process writes its own
+# file (keyed by `process_index`), mirroring the per-process random state files, because with
+# distributed training the gradients accumulated inside a window are local to each process until
+# the synchronization microstep.
+GRADIENT_ACCUMULATION_STATE_EXTENSION = ".safetensors"
+_GRAD_ACCUM_STEP_KEY = "__accelerate_step__"
+_GRAD_ACCUM_NUM_STEPS_KEY = "__accelerate_num_steps__"
+
+
+def _gradient_accumulation_state_file(directory, process_index: int) -> Path:
+    return Path(directory).joinpath(
+        f"{GRADIENT_ACCUMULATION_STATE_NAME}_{process_index}{GRADIENT_ACCUMULATION_STATE_EXTENSION}"
+    )
+
+
+def _iter_model_parameters(models: list[torch.nn.Module]):
+    """Yields `(model_index, parameter_index, parameter)` for every parameter of every model."""
+    for model_index, model in enumerate(models):
+        for parameter_index, parameter in enumerate(model.parameters()):
+            yield model_index, parameter_index, parameter
+
+
+def save_gradient_accumulation_state(
+    output_dir: str,
+    models: list[torch.nn.Module],
+    process_index: int,
+    step: int,
+    num_steps: int,
+) -> Path:
+    """
+    Persists the in-progress gradient accumulation window so training can be resumed after a
+    checkpoint taken at any microstep of the window.
+
+    At a window boundary (`step % num_steps == 0`) the optimizer has already consumed the
+    accumulated gradients (and the training counter is saved with the random states), so only a
+    tiny progress marker is written. Mid-window, the currently accumulated `.grad` tensors of all
+    model parameters are saved, one copy per process, using safetensors to keep the file size
+    essentially equal to the raw gradient data.
+
+    Args:
+        output_dir (`str` or `os.PathLike`):
+            The checkpoint directory to write the state into.
+        models (`List[torch.nn.Module]`):
+            The models whose accumulated gradients should be saved (the prepared models stored on
+            the `Accelerator`).
+        process_index (`int`):
+            The current process index in the `Accelerator` state.
+        step (`int`):
+            The current microstep count (`Accelerator.step`) at the time of saving.
+        num_steps (`int`):
+            The number of microsteps per gradient accumulation window.
+
+    Returns:
+        The path of the written state file.
+    """
+    output_file = _gradient_accumulation_state_file(output_dir, process_index)
+    step = int(step)
+    num_steps = int(num_steps) if num_steps is not None else 1
+
+    tensors = {
+        _GRAD_ACCUM_STEP_KEY: torch.tensor(step, dtype=torch.int64),
+        _GRAD_ACCUM_NUM_STEPS_KEY: torch.tensor(num_steps, dtype=torch.int64),
+    }
+
+    # Only dump the accumulated gradients when the checkpoint is taken inside an accumulation
+    # window. At a boundary the window is complete and the canonical training loop has already
+    # performed the optimizer step and reset the gradients.
+    save_gradients = num_steps > 1 and (step % num_steps) != 0
+    num_gradients = 0
+    if save_gradients:
+        for model_index, parameter_index, parameter in _iter_model_parameters(models):
+            if parameter.grad is None:
+                continue
+            key = f"grad_{model_index}_{parameter_index}"
+            # Store a compact CPU copy: safetensors cannot serialize non-CPU/non-contiguous tensors.
+            tensors[key] = parameter.grad.detach().to(device="cpu").contiguous()
+            num_gradients += 1
+
+    save_file(tensors, output_file)
+    if num_gradients > 0:
+        logger.info(
+            f"Gradient accumulation state ({num_gradients} gradient tensors, step={step}, "
+            f"num_steps={num_steps}) saved in {output_file}"
+        )
+    else:
+        logger.info(f"Gradient accumulation progress (step={step}, num_steps={num_steps}) saved in {output_file}")
+    return output_file
+
+
+def load_gradient_accumulation_state(
+    input_dir: str,
+    models: list[torch.nn.Module],
+    process_index: int,
+) -> int:
+    """
+    Restores the accumulated gradient window written by
+    [`~accelerate.checkpointing.save_gradient_accumulation_state`].
+
+    Checkpoints created by older versions of Accelerate do not contain this file; in that case
+    this function is a no-op so existing checkpoints remain loadable.
+
+    Args:
+        input_dir (`str` or `os.PathLike`):
+            The checkpoint directory to load the state from.
+        models (`List[torch.nn.Module]`):
+            The models whose parameters should receive the saved accumulated gradients.
+        process_index (`int`):
+            The current process index in the `Accelerator` state.
+
+    Returns:
+        The number of gradient tensors restored.
+    """
+    input_file = _gradient_accumulation_state_file(input_dir, process_index)
+    if not input_file.exists():
+        return 0
+
+    state = load_file(input_file, device="cpu")
+    num_restored = 0
+    for model_index, parameter_index, parameter in _iter_model_parameters(models):
+        key = f"grad_{model_index}_{parameter_index}"
+        if key not in state:
+            continue
+        saved_grad = state[key]
+        # Move the restored gradient back onto the parameter device / dtype. The saved values are
+        # exact (safetensors stores the raw tensors), so resumed accumulation is numerically
+        # identical to an uninterrupted run.
+        restored_grad = saved_grad.to(device=parameter.device, dtype=parameter.dtype)
+        if parameter.grad is None:
+            parameter.grad = restored_grad
+        else:
+            parameter.grad.copy_(restored_grad)
+        num_restored += 1
+
+    saved_step = state.get(_GRAD_ACCUM_STEP_KEY)
+    if saved_step is not None:
+        logger.info(
+            f"Gradient accumulation state loaded from {input_file} "
+            f"(restored {num_restored} gradient tensors, saved step={int(saved_step.item())})"
+        )
+    else:
+        logger.info(f"Gradient accumulation state loaded from {input_file} (restored {num_restored} gradients)")
+    return num_restored
 
 
 def save_custom_state(obj, path: str, index: int = 0, save_on_each_node: bool = False) -> None:
