@@ -379,11 +379,105 @@ def test_skip_first_batches_preserves_metric_samples(accelerator):
     assert gathered == list(range(4, 10))
 
 
+def _check_gathered_metric_samples(accelerator, dataset, num_samples, batch_size, use_gather_object=False):
+    """Evaluate `dataset` and assert that gathering keeps exactly the evaluated samples, each as often as sampled.
+
+    The dataset emits deterministic indices in `[0, num_samples)`, so a correct gather yields every index once.
+    """
+    dataloader = accelerator.prepare(DataLoader(dataset, batch_size=batch_size))
+    gathered = []
+    for batch in dataloader:
+        if use_gather_object:
+            # object samples arrive as a plain list; `gather_for_metrics` returns a trimmed list
+            gathered.extend(accelerator.gather_for_metrics(batch, use_gather_object=True))
+        else:
+            gathered.extend(accelerator.gather_for_metrics(batch).tolist())
+    assert sorted(gathered) == list(range(num_samples)), (
+        accelerator.num_processes,
+        num_samples,
+        batch_size,
+        use_gather_object,
+        len(gathered),
+    )
+
+
+def test_gather_for_metrics_keeps_only_evaluated_samples(accelerator):
+    """Check that `gather_for_metrics` drops padding without dropping or duplicating real samples.
+
+    Covers one/two/three processes and several batch sizes, for map-style datasets (default sharding),
+    sized iterable datasets sharded per process (``dispatch_batches=False``), and plain-object inputs.
+    """
+
+    class SizedIterableDataset(IterableDataset):
+        def __init__(self, num_samples):
+            self.num_samples = num_samples
+
+        def __len__(self):
+            return self.num_samples
+
+        def __iter__(self):
+            yield from range(self.num_samples)
+
+    class SizedMapDataset(Dataset):
+        def __init__(self, num_samples):
+            self.num_samples = num_samples
+
+        def __len__(self):
+            return self.num_samples
+
+        def __getitem__(self, index):
+            return index
+
+    num_processes = accelerator.num_processes
+    batch_sizes = (1, 2, num_processes, num_processes * 2 + 1, 8)
+
+    # Map-style datasets go through `BatchSamplerShard` (the default, non-dispatching sharding).
+    for batch_size in batch_sizes:
+        for num_samples in (1, num_processes * batch_size - 1, num_processes * batch_size + 3, 21):
+            _check_gathered_metric_samples(accelerator, SizedMapDataset(num_samples), num_samples, batch_size)
+
+    # Sized `IterableDataset`s sharded per process must report the unpadded length and global batch size.
+    old_dispatch = accelerator.dataloader_config.dispatch_batches
+    try:
+        accelerator.dataloader_config.dispatch_batches = False
+        for batch_size in batch_sizes:
+            for num_samples in (1, num_processes * batch_size - 1, num_processes * batch_size + 3, 21):
+                _check_gathered_metric_samples(accelerator, SizedIterableDataset(num_samples), num_samples, batch_size)
+    finally:
+        accelerator.dataloader_config.dispatch_batches = old_dispatch
+
+    # Object inputs go through `gather_object`, which trims the flattened list instead of tensors.
+    for batch_size in (2, 4):
+        for num_samples in (1, num_processes * batch_size + 1, 17):
+            _check_gathered_metric_samples(
+                accelerator, SizedMapDataset(num_samples), num_samples, batch_size, use_gather_object=True
+            )
+    old_dispatch = accelerator.dataloader_config.dispatch_batches
+    try:
+        accelerator.dataloader_config.dispatch_batches = False
+        for batch_size in (2, 4):
+            for num_samples in (1, num_processes * batch_size + 1, 17):
+                _check_gathered_metric_samples(
+                    accelerator, SizedIterableDataset(num_samples), num_samples, batch_size, use_gather_object=True
+                )
+    finally:
+        accelerator.dataloader_config.dispatch_batches = old_dispatch
+
+
+def test_gather_for_metrics_keeps_only_evaluated_samples_main():
+    """Zero-argument entry point so the test can run under `debug_launcher` with any process count."""
+    accelerator = Accelerator()
+    test_gather_for_metrics_keeps_only_evaluated_samples(accelerator)
+
+
 def main():
     accelerator = create_accelerator()
     torch.manual_seed(accelerator.process_index)
 
     test_skip_first_batches_preserves_metric_samples(accelerator)
+
+    accelerator.print("Test that gather_for_metrics keeps only the evaluated samples")
+    test_gather_for_metrics_keeps_only_evaluated_samples(accelerator)
 
     accelerator.print("Test that even_batches variable ensures uniform batches across processes")
     test_default_ensures_even_batch_sizes()

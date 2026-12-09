@@ -14,8 +14,13 @@
 
 import unittest
 
+from parameterized import parameterized
+
 from accelerate import debug_launcher
 from accelerate.test_utils import require_cpu, test_ops, test_script
+from accelerate.test_utils.scripts.test_distributed_data_loop import (
+    test_gather_for_metrics_keeps_only_evaluated_samples_main as gather_for_metrics_keeps_only_evaluated_samples,
+)
 
 
 @require_cpu
@@ -25,3 +30,7 @@ class MultiCPUTester(unittest.TestCase):
 
     def test_ops(self):
         debug_launcher(test_ops.main)
+
+    @parameterized.expand([(1,), (2,), (3,)])
+    def test_gather_for_metrics_keeps_only_evaluated_samples(self, num_processes):
+        debug_launcher(gather_for_metrics_keeps_only_evaluated_samples, num_processes=num_processes)

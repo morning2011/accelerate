@@ -328,6 +328,12 @@ class IterableDatasetShard(IterableDataset):
         else:
             return math.ceil(len(self.dataset) / (self.batch_size * self.num_processes)) * self.batch_size
 
+    @property
+    def total_dataset_length(self):
+        # The length of the *original* dataset, before the shard padded the last batch with duplicates.
+        # `len(self)` counts the padded samples, which would make `gather_for_metrics` trim valid samples.
+        return len(self.dataset)
+
     def __iter__(self):
         if (
             not hasattr(self.dataset, "set_epoch")
@@ -395,8 +401,29 @@ class DataLoaderStateMixin:
         self.reset()
         with suppress(Exception):
             if not self._drop_last:
-                length = getattr(self.dataset, "total_dataset_length", len(self.dataset))
-                self.remainder = length % self.total_batch_size
+                batch_sampler = getattr(self.batch_sampler, "batch_sampler", self.batch_sampler)
+                if getattr(batch_sampler, "drop_last", False):
+                    # A batch sampler that drops the last batch has already dropped the incomplete tail, so
+                    # the batch it yields last is complete and `gather_for_metrics` has nothing to trim.
+                    # `torch.utils.data.DataLoader` does not copy that flag onto the dataloader itself when
+                    # the batch sampler is passed explicitly (`dataloader.drop_last` stays `False`), so it
+                    # has to be read from the batch sampler.
+                    self.remainder = 0
+                else:
+                    length = getattr(self.dataset, "total_dataset_length", len(self.dataset))
+                    # A sized sampler can select fewer or more samples than the dataset contains
+                    # (e.g. `SubsetRandomSampler` or `WeightedRandomSampler`), in which case it is
+                    # the number of samples it selects that determines the size of the final batch.
+                    # This lookup is guarded on its own: a sampler without `__len__` is not sized, in which
+                    # case the dataset length must be kept as the fallback instead of leaving `remainder`
+                    # unset (i.e. -1).
+                    with suppress(Exception):
+                        sampler = getattr(batch_sampler, "sampler", None)
+                        while isinstance(sampler, BatchSampler):
+                            sampler = getattr(sampler, "sampler", None)
+                        if sampler is not None:
+                            length = len(sampler)
+                    self.remainder = length % self.total_batch_size
         self.gradient_state._add_dataloader(self)
 
     def end(self):
@@ -566,9 +593,9 @@ class DataLoaderShard(DataLoaderAdapter, DataLoaderStateMixin):
     def __iter__(self):
         if self.rng_types is not None:
             synchronize_rng_states(self.rng_types, self.synchronized_generator)
+        self.set_epoch(self.iteration)
         self.begin()
 
-        self.set_epoch(self.iteration)
         dataloader_iter = self.base_dataloader.__iter__()
         # We iterate one batch ahead to check when we are at the end
         try:
@@ -629,6 +656,14 @@ class DataLoaderShard(DataLoaderAdapter, DataLoaderStateMixin):
 
     @property
     def total_batch_size(self):
+        # An `IterableDatasetShard` shards the data itself, so `batch_size` on our batch sampler is the
+        # per-process size; the global size is encoded on the shard (split or multiplied by processes).
+        if isinstance(self.dataset, IterableDatasetShard):
+            return (
+                self.dataset.batch_size
+                if self.dataset.split_batches
+                else (self.dataset.batch_size * self.dataset.num_processes)
+            )
         batch_sampler = self.sampler if isinstance(self.sampler, BatchSampler) else self.batch_sampler
         while isinstance(batch_sampler, SkipBatchSampler):
             batch_sampler = batch_sampler.batch_sampler
@@ -640,10 +675,14 @@ class DataLoaderShard(DataLoaderAdapter, DataLoaderStateMixin):
 
     @property
     def total_dataset_length(self):
-        if hasattr(self.dataset, "total_length"):
-            return self.dataset.total_length
+        # Unwrap the sharded iterable dataset so the *original* (unpadded) length is reported.
+        dataset = self.dataset.dataset if isinstance(self.dataset, IterableDatasetShard) else self.dataset
+        if hasattr(dataset, "total_length"):
+            return dataset.total_length
+        elif hasattr(dataset, "total_dataset_length"):
+            return dataset.total_dataset_length
         else:
-            return len(self.dataset)
+            return len(dataset)
 
     def get_sampler(self):
         return get_sampler(self)
@@ -961,9 +1000,16 @@ class DataLoaderDispatcher(DataLoaderAdapter, DataLoaderStateMixin):
 
     @property
     def total_batch_size(self):
-        return (
-            self.dataset.batch_size if self.split_batches else (self.dataset.batch_size * self.dataset.num_processes)
-        )
+        batch_size = getattr(self.dataset, "batch_size", None)
+        num_processes = getattr(self.dataset, "num_processes", self.state.num_processes)
+        if batch_size is None:
+            # Dispatch mode is also used for ordinary map-style datasets, where the wrapped dataset has no
+            # `batch_size`; fall back to the batch sampler of the underlying dataloader.
+            batch_sampler = getattr(self.batch_sampler, "batch_sampler", self.batch_sampler)
+            batch_size = getattr(batch_sampler, "batch_size", None)
+        if batch_size is None:
+            raise ValueError("Could not find the batch size of the underlying dataloader.")
+        return batch_size if self.split_batches else (batch_size * num_processes)
 
     @property
     def total_dataset_length(self):
@@ -993,11 +1039,11 @@ def get_sampler(dataloader):
         `torch.utils.data.Sampler`: The sampler associated to the dataloader
     """
     sampler_is_batch_sampler = isinstance(dataloader.sampler, BatchSampler)
-    if sampler_is_batch_sampler:
-        sampler = getattr(dataloader.sampler, "sampler", None)
-    else:
-        sampler = getattr(dataloader.batch_sampler, "sampler", None)
-    return sampler
+    batch_sampler = dataloader.sampler if sampler_is_batch_sampler else dataloader.batch_sampler
+    # Unwrap sharded/nested batch samplers so we always return the sampler over individual examples.
+    while hasattr(batch_sampler, "batch_sampler"):
+        batch_sampler = batch_sampler.batch_sampler
+    return getattr(batch_sampler, "sampler", None)
 
 
 def prepare_data_loader(

@@ -18,7 +18,14 @@ import weakref
 import pytest
 import torch
 from parameterized import parameterized
-from torch.utils.data import BatchSampler, DataLoader, IterableDataset
+from torch.utils.data import (
+    BatchSampler,
+    DataLoader,
+    IterableDataset,
+    Sampler,
+    SequentialSampler,
+    SubsetRandomSampler,
+)
 
 from accelerate import Accelerator, PartialState
 from accelerate.data_loader import (
@@ -94,6 +101,16 @@ class SimpleBatchSampler(BatchSampler):
 
     def set_epoch(self, epoch):
         self.epoch = epoch
+
+
+class UnsizedSampler(Sampler):
+    """A sampler selecting `num_samples` items without implementing `__len__`."""
+
+    def __init__(self, num_samples):
+        self.num_samples = num_samples
+
+    def __iter__(self):
+        return iter(range(self.num_samples))
 
 
 class DataLoaderTester(AccelerateTestCase):
@@ -630,6 +647,145 @@ class DataLoaderTester(AccelerateTestCase):
 
         assert [batch.tolist() for batch in resumed] == [[4, 5]]
         assert resumed.remainder == -1
+
+    def _gathered_from_shards(self, dataloaders):
+        """Emulate `gather_for_metrics` across several prepared dataloaders without a process group."""
+        batches = [[batch.tolist() for batch in dataloader] for dataloader in dataloaders]
+        gathered = []
+        for index, process_batches in enumerate(zip(*batches)):
+            combined = [item for process_batch in process_batches for item in process_batch]
+            if index == len(batches[0]) - 1 and dataloaders[0].remainder > 0:
+                combined = combined[: dataloaders[0].remainder]
+            gathered.extend(combined)
+        return gathered
+
+    def test_remainder_uses_sampler_length(self):
+        # Regression test for https://github.com/huggingface/accelerate/issues/4588: a sized sampler that
+        # selects fewer samples than the dataset contains must drive the final-batch remainder, otherwise
+        # `gather_for_metrics` drops valid samples.
+        sampler = SubsetRandomSampler(range(10), generator=torch.Generator().manual_seed(42))
+        dataloader = prepare_data_loader(
+            DataLoader(range(21), batch_size=4, sampler=sampler), num_processes=1, process_index=0
+        )
+        gathered = self._gathered_from_shards([dataloader])
+
+        assert dataloader.remainder == 2
+        assert gathered == [2, 6, 1, 8, 4, 5, 0, 9, 3, 7]
+
+    def test_remainder_uses_sampler_length_across_processes(self):
+        # Regression test for https://github.com/huggingface/accelerate/issues/4588: with several processes,
+        # computing the remainder from the dataset length instead of the sampler length keeps padding duplicates
+        # in the gathered last batch.
+        def make_loader(process_index):
+            sampler = SubsetRandomSampler(range(10), generator=torch.Generator().manual_seed(42))
+            return prepare_data_loader(
+                DataLoader(range(21), batch_size=4, sampler=sampler),
+                num_processes=2,
+                process_index=process_index,
+            )
+
+        dataloaders = [make_loader(index) for index in range(2)]
+        gathered = self._gathered_from_shards(dataloaders)
+
+        assert [dataloader.remainder for dataloader in dataloaders] == [2, 2]
+        assert gathered == [2, 6, 1, 8, 4, 5, 0, 9, 3, 7]
+
+    def test_remainder_falls_back_to_dataset_length_without_sized_sampler(self):
+        # A sampler without `__len__` must keep using the dataset length, instead of the guarded sampler-length
+        # lookup leaving `remainder` at its -1 default.
+        sampler = UnsizedSampler(10)
+        with pytest.raises(TypeError):
+            len(sampler)
+
+        dataloader = prepare_data_loader(DataLoader(range(21), batch_size=4, sampler=sampler), num_processes=1)
+        for _ in dataloader:
+            pass
+
+        # The sampler selects 10 samples, but the dataset length still drives the remainder: 21 % 4 == 1
+        assert dataloader.remainder == 1
+
+    def test_remainder_ignores_batch_sampler_dropping_last_batch(self):
+        # An explicit `BatchSampler(drop_last=True)` has already dropped the incomplete tail, so the batch it
+        # yields last is complete and `gather_for_metrics` must not trim valid samples off it.
+        # `torch.utils.data.DataLoader` does not copy `drop_last` from an explicitly passed batch sampler
+        # (`dataloader.drop_last` stays False), which is what made this case slip through.
+        dataset = range(10)
+        batch_sampler = BatchSampler(SequentialSampler(dataset), batch_size=4, drop_last=True)
+        dataloader = DataLoader(dataset, batch_sampler=batch_sampler)
+
+        assert dataloader.drop_last is False
+        assert [batch.tolist() for batch in dataloader] == [[0, 1, 2, 3], [4, 5, 6, 7]]
+
+        shards, remainders = [], []
+        for process_index in range(2):
+            prepared = prepare_data_loader(dataloader, num_processes=2, process_index=process_index)
+            shards.append([batch.tolist() for batch in prepared])
+            remainders.append(prepared.remainder)
+
+        assert shards == [[[0, 1, 2, 3]], [[4, 5, 6, 7]]]
+        assert remainders == [0, 0]
+        gathered = [sample for shard in shards for batch in shard[-1:] for sample in batch]
+        returned = gathered[: remainders[0]] if remainders[0] > 0 else gathered
+        assert returned == list(range(8))
+
+    @parameterized.expand([(False, False), (False, True), (True, False), (True, True)])
+    def test_iterable_shard_global_metadata(self, split_batches, drop_last):
+        # A sized `IterableDataset` wrapped in `IterableDatasetShard` must report the unpadded dataset length and
+        # the global total batch size, so `remainder` (and `gather_for_metrics`) trims the right number of samples.
+        for num_processes in (2, 4):
+            batch_size = 8
+            total_batch_size = batch_size if split_batches else batch_size * num_processes
+            size = total_batch_size + 3
+            dataloader = prepare_data_loader(
+                DataLoader(SimpleIterableDataset(size), batch_size=batch_size, drop_last=drop_last),
+                num_processes=num_processes,
+                process_index=0,
+                split_batches=split_batches,
+                dispatch_batches=False,
+            )
+            assert dataloader.total_batch_size == total_batch_size
+            assert dataloader.total_dataset_length == size
+            for _ in dataloader:
+                assert dataloader.remainder == (-1 if drop_last else 3)
+            resumed = skip_first_batches(dataloader, num_batches=1)
+            assert resumed.total_batch_size == total_batch_size
+            assert resumed.total_dataset_length == size
+            for _ in resumed:
+                assert resumed.remainder == (-1 if drop_last else 3)
+
+    def test_iterable_shard_metric_samples(self):
+        # End-to-end check that gathering a sized `IterableDataset` sharded across processes keeps exactly the
+        # evaluated samples (plus the intentional padding duplicates, which `gather_for_metrics` trims).
+
+        class DeterministicIterableDataset(IterableDataset):
+            def __init__(self, size):
+                self.size = size
+
+            def __len__(self):
+                return self.size
+
+            def __iter__(self):
+                yield from torch.arange(self.size)
+
+        for num_processes in (2, 3):
+            for split_batches in (False, True):
+                batch_size = 4
+                if split_batches and batch_size % num_processes != 0:
+                    continue
+                global_batch_size = batch_size if split_batches else batch_size * num_processes
+                for size in (1, global_batch_size, global_batch_size + 3, 2 * global_batch_size + 1):
+                    dataloaders = [
+                        prepare_data_loader(
+                            DataLoader(DeterministicIterableDataset(size), batch_size=batch_size),
+                            num_processes=num_processes,
+                            process_index=process_index,
+                            split_batches=split_batches,
+                            dispatch_batches=False,
+                        )
+                        for process_index in range(num_processes)
+                    ]
+                    gathered = self._gathered_from_shards(dataloaders)
+                    assert sorted(gathered) == list(range(size)), (num_processes, split_batches, size, gathered)
 
     def test_end_of_dataloader(self):
         dataloader = DataLoaderShard(list(range(16)), batch_size=4)
